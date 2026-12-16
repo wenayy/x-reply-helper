@@ -288,7 +288,10 @@
     pending.delete(d.rid);
     p.btn.textContent = "✨ Reply";
     if (d.error) return flash(d.error);
-    showPicker(p.article, d.gist, d.options?.length ? d.options : [d.text]);
+    const list = d.options?.length ? d.options : [d.text];
+    showPicker(p.article, d.gist, list);
+    putInBox(p.article, list[0]); // open the reply box already filled; the picker swaps options
+
   });
 
   // --- panel ---
