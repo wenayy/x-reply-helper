@@ -17,7 +17,10 @@
     // Reads both X's 2026 data shape (details / relationship_counts) and the older legacy shape.
     if (o.__typename === "Tweet" && o.rest_id && o.core?.user_results?.result) {
       const u = o.core.user_results.result, rp = u.relationship_perspectives || {}, L = o.legacy || {}, d = o.details || {};
-      tweets.set(o.rest_id, {
+      const prev = tweets.get(o.rest_id) || {};
+      // Stripped copy (no text, no time): ignore it if we already have this post.
+      if (!d.created_at_ms && !L.created_at && prev.sn) { for (const v of Object.values(o)) ingest(v); return; }
+      const next = {
         sn: u.core?.screen_name || u.legacy?.screen_name,
         followers: u.relationship_counts?.followers ?? u.legacy?.followers_count ?? 0,
         following: !!(rp.following ?? u.legacy?.following),
@@ -30,7 +33,12 @@
         media: (JSON.stringify(o.media_entities2 || o.legacy?.extended_entities || "").match(/https:\/\/pbs\.twimg\.com\/[^"]+?\.(?:jpg|png|webp)|https:\/\/pbs\.twimg\.com\/[a-z_]*thumb[^"]+/g) || []).filter((x, i, a) => a.indexOf(x) === i).slice(0, 2),
         card: (JSON.stringify(o.card || "").match(/"key":"title","value":\{"string_value":"([^"]+)"/) || [])[1] || "",
         quote: (() => { const q = o.quoted_status_result?.result; const t = q?.tweet || q; return t?.details?.full_text || t?.legacy?.full_text || ""; })(),
-      });
+      };
+      // X sends the same post in several shapes (feed, hover cards…); some lack text. Never let an empty copy wipe a full one.
+      for (const k of ["text", "quote", "card", "bio", "name"]) if (!next[k] && prev[k]) next[k] = prev[k];
+      if (!next.media.length && prev.media?.length) next.media = prev.media;
+      next.views = Math.max(next.views, prev.views || 0);
+      tweets.set(o.rest_id, next);
     }
     for (const v of Object.values(o)) ingest(v);
   }
@@ -263,7 +271,11 @@
     const rid = Math.random().toString(36).slice(2);
     pending.set(rid, { article, btn, id });
     btn.textContent = "✨ thinking…";
-    window.postMessage({ xh: "draft", rid, post: { author: info.sn, name: info.name, bio: info.bio, text: info.text, quote: info.quote, card: info.card, media: info.media } }, "*");
+    // Backup: the text X actually shows on the page.
+    const shown = article.querySelector('[data-testid="tweetText"], div[lang]')?.innerText?.trim() || "";
+    const text = info.text.length >= shown.length ? info.text : shown;
+    if (!text && !info.media.length) { btn.textContent = "✨ Reply"; pending.delete(rid); return flash("Could not read this post's text."); }
+    window.postMessage({ xh: "draft", rid, post: { author: info.sn, name: info.name, bio: info.bio, text, quote: info.quote, card: info.card, media: info.media } }, "*");
   }
   window.addEventListener("message", (e) => {
     if (e.source === window && e.data?.xh === "classify-result") asks.get(e.data.rid)?.(e.data.labels);
