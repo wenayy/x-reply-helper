@@ -206,9 +206,8 @@
   }
 
   function nameRow(a) {
-    const name = a.querySelector('[data-testid="User-Name"]');
-    if (name) return name.parentElement;
-    let el = a.querySelector('[id$="-time"]') || a.querySelector('a[href*="/status/"]');
+    // Climb from the name/time to the row that sits in the post's main column, so the pill gets its own line.
+    let el = a.querySelector('[data-testid="User-Name"]') || a.querySelector('[id$="-time"]') || a.querySelector("time")?.closest("a") || a.querySelector('a[href*="/status/"]');
     while (el && el.parentElement && el.parentElement !== a && getComputedStyle(el.parentElement).flexDirection !== "column") el = el.parentElement;
     return el && el !== a ? el : null;
   }
@@ -241,17 +240,34 @@
 
   // --- AI reply drafts; the user picks one and presses Post ---
   const pending = new Map();
-  function replyBox() {
-    return document.querySelector('[data-testid="tweetTextarea_0"], textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]');
+  // Only ever fill a reply box for THIS post: the reply dialog showing @author, or the inline box on
+  // this post's own page. Never the "What's happening" box at the top of Home (that would be a new post).
+  const EDITOR = '[data-testid="tweetTextarea_0"], textarea[aria-label="Post your reply"], textarea[placeholder="Post your reply"]';
+  function replyBox(id, sn) {
+    const dlg = document.querySelector('[role="dialog"]');
+    if (dlg) return sn && dlg.innerText.includes("@" + sn) ? dlg.querySelector(EDITOR) : null;
+    return location.pathname.includes("/status/" + id) ? document.querySelector(EDITOR) : null;
   }
+  const boxText = (b) => (b.value ?? b.innerText).trim();
   async function putInBox(article, text) {
-    let box = replyBox();
-    if (!box) article.querySelector('[data-testid="reply"], button[aria-label$="Reply"]')?.click();
-    for (let i = 0; i < 30 && !(box = replyBox()); i++) await new Promise((r) => setTimeout(r, 100));
+    const id = articleId(article), sn = tweets.get(id)?.sn;
+    let box = replyBox(id, sn);
+    if (!box) {
+      if (document.querySelector('[role="dialog"]')) return flash("Close the open reply box first.");
+      article.querySelector('[data-testid="reply"], button[aria-label$="Reply"]')?.click();
+      for (let i = 0; i < 30 && !(box = replyBox(id, sn)); i++) await new Promise((r) => setTimeout(r, 100));
+    }
     if (!box) return flash("Reply box did not open.");
     box.focus();
     document.execCommand("selectAll", false);
     document.execCommand("insertText", false, text);
+    await new Promise((r) => setTimeout(r, 60));
+    if (boxText(box) !== text.trim()) { // editor kept old text: clear, then type once
+      box.focus();
+      document.execCommand("selectAll", false);
+      document.execCommand("delete", false);
+      document.execCommand("insertText", false, text);
+    }
   }
 
   // Picker under the pill: what the AI understood + the reply options. Click one to put it in the reply box.
