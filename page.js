@@ -19,8 +19,31 @@
     return null; // unknown: filters let it through
   }
 
+  // Older REST feed (/i/api/1.1/...timeline.json): posts and users sit in globalObjects.
+  function ingestRest(g) {
+    for (const [id, t] of Object.entries(g.tweets || {})) {
+      const u = g.users?.[t.user_id_str] || {}, prev = tweets.get(id) || {};
+      tweets.set(id, {
+        ...prev,
+        sn: u.screen_name || prev.sn,
+        followers: u.followers_count ?? prev.followers ?? 0,
+        following: !!(u.following ?? prev.following),
+        followedBy: !!(u.followed_by ?? prev.followedBy),
+        created: Date.parse(t.created_at) || prev.created || Date.now(),
+        text: t.full_text || t.text || prev.text || "",
+        views: Math.max(+(t.ext_views?.count || 0), prev.views || 0),
+        replies: t.reply_count ?? prev.replies ?? null,
+        name: u.name || prev.name || "",
+        bio: u.description || prev.bio || "",
+        media: prev.media || (t.extended_entities?.media || []).map((m) => m.media_url_https).filter(Boolean).slice(0, 2),
+        card: prev.card || "", quote: prev.quote || "",
+      });
+    }
+  }
+
   function ingest(o) {
     if (!o || typeof o !== "object") return;
+    if (o.globalObjects) ingestRest(o.globalObjects);
     // Reads both X's 2026 data shape (details / relationship_counts) and the older legacy shape.
     if (o.__typename === "Tweet" && o.rest_id && o.core?.user_results?.result) {
       const u = o.core.user_results.result, rp = u.relationship_perspectives || {}, L = o.legacy || {}, d = o.details || {};
@@ -54,9 +77,13 @@
 
   // Feed filtering happens on the data, before X renders it: failing posts are removed from the
   // timeline response, so X's virtualized list never reserves space for them (no gaps, no dimming).
-  const TIMELINES = /\/(HomeTimeline|HomeLatestTimeline|SearchTimeline|ListLatestTweetsTimeline|GenericTimelineById)\b/;
+  const TIMELINES = /\/(HomeTimeline|HomeLatestTimeline|SearchTimeline|ListLatestTweetsTimeline|GenericTimelineById)\b|\/timeline[^/]*\.json/;
+  const isApi = (url) => /\/graphql\/|\/i\/api\/|api\.x\.com/.test(url);
   let removedTotal = 0;
 
+  const entryKey = (e) => e.entryId || e.entry_id || "";
+  const entryTweetId = (e) =>
+    firstTweet(e.content)?.rest_id || e.content?.item?.content?.tweet?.id || entryKey(e).match(/^tweet-(\d+)$/)?.[1];
   function firstTweet(o) {
     if (!o || typeof o !== "object") return null;
     if (o.__typename === "Tweet" && o.rest_id) return o;
@@ -94,10 +121,9 @@
     for (const [k, v] of Object.entries(o)) {
       if (k === "entries" && Array.isArray(v)) {
         o[k] = v.filter((e) => {
-          if (/^cursor-/.test(e.entryId || e.entry_id || "")) return true;
-          const t = firstTweet(e.content);
-          const info = t && tweets.get(t.rest_id);
-          if (info && reason(info, t.rest_id)) { removedTotal++; return false; }
+          if (/^cursor-/.test(entryKey(e))) return true;
+          const id = entryTweetId(e), info = id && tweets.get(id);
+          if (info && reason(info, id)) { removedTotal++; return false; }
           return true;
         });
         if (S.sort === "rising") sortRising(o, k);
@@ -108,10 +134,10 @@
   // Reorder posts in a batch fastest-rising first; reuse the batch's own sort_index values so X keeps the order.
   function sortRising(o, k) {
     const list = o[k], key = (e) => ("sort_index" in e ? "sort_index" : "sortIndex");
-    const posts = list.filter((e) => !/^cursor-/.test(e.entryId || e.entry_id || "") && tweets.get(firstTweet(e.content)?.rest_id));
+    const posts = list.filter((e) => !/^cursor-/.test(entryKey(e)) && tweets.get(entryTweetId(e)));
     if (posts.length < 2 || !posts.every((e) => /^\d+$/.test(String(e[key(e)])))) return;
     const slots = posts.map((e) => e[key(e)]).sort((a, b) => (BigInt(b) > BigInt(a) ? 1 : -1));
-    posts.sort((a, b) => speed(tweets.get(firstTweet(b.content).rest_id)) - speed(tweets.get(firstTweet(a.content).rest_id)));
+    posts.sort((a, b) => speed(tweets.get(entryTweetId(b))) - speed(tweets.get(entryTweetId(a))));
     posts.forEach((e, i) => (e[key(e)] = slots[i]));
     let p = 0;
     o[k] = list.map((e) => (posts.includes(e) ? posts[p++] : e));
@@ -123,9 +149,9 @@
     const init = arguments[1];
     const res = await of.apply(this, arguments);
     try {
-      if (!url.includes("/graphql/")) return res;
+      if (!isApi(url)) return res;
       if (url.includes("/CreateTweet")) { if (res.ok) onPost(init?.body); return res; }
-      if (!res.ok) return res;
+      if (!res.ok || !/json/.test(res.headers.get("content-type") || "")) return res;
       const j = await res.clone().json();
       ingest(j);
       schedule();
@@ -139,20 +165,41 @@
     return res;
   };
 
-  // X mostly loads data with XMLHttpRequest; hook it too.
+  // X also loads data with XMLHttpRequest. Timelines get filtered there too: the response getters
+  // on this request return the filtered copy, whichever listener X reads it from.
   const XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (m, url) { this._xhUrl = String(url); return XO.apply(this, arguments); };
-  XMLHttpRequest.prototype.send = function (body) {
-    const url = this._xhUrl || "";
-    if (url.includes("/graphql/")) {
-      this.addEventListener("load", () => {
-        try {
-          if (this.status >= 300) return;
-          if (url.includes("/CreateTweet")) return onPost(body);
-          const j = this.responseType === "json" ? this.response : JSON.parse(this.responseText);
-          ingest(j); schedule();
-        } catch {}
-      });
+  const P = XMLHttpRequest.prototype;
+  const getText = Object.getOwnPropertyDescriptor(P, "responseText").get, getResp = Object.getOwnPropertyDescriptor(P, "response").get;
+  P.open = function (m, url) { this._xhUrl = String(url); return XO.apply(this, arguments); };
+  P.send = function (body) {
+    const url = this._xhUrl || "", xhr = this;
+    if (isApi(url)) {
+      if (url.includes("/CreateTweet")) xhr.addEventListener("load", () => xhr.status < 300 && onPost(body));
+      else {
+        let done; // filtered result, computed once when the response is complete
+        const result = () => {
+          if (done !== undefined || xhr.readyState !== 4) return done;
+          done = null;
+          try {
+            if (xhr.status >= 300) return done;
+            const rt = xhr.responseType;
+            const j = rt === "json" ? getResp.call(xhr) : rt === "" || rt === "text" ? JSON.parse(getText.call(xhr)) : null;
+            if (!j) return done;
+            ingest(j); schedule();
+            if (S.on && TIMELINES.test(url)) {
+              if (S.topic !== "all") labelBatch(j); // async: labels apply from the next batch on
+              filterEntries(j); renderCount();
+              done = j;
+            }
+          } catch {}
+          return done;
+        };
+        Object.defineProperty(xhr, "responseText", { get() { const j = result(); return j ? JSON.stringify(j) : getText.call(xhr); } });
+        Object.defineProperty(xhr, "response", {
+          get() { const j = result(); return !j ? getResp.call(xhr) : xhr.responseType === "json" ? j : JSON.stringify(j); },
+        });
+        xhr.addEventListener("load", result);
+      }
     }
     return XS.apply(this, arguments);
   };
