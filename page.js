@@ -12,6 +12,13 @@
   const tweets = new Map(); // tweet id -> info
   const repliesToday = (sn) => (R.users[sn] || []).length;
 
+  // Engagement counts sit in "legacy" (old shape) or a counts-like object (2026 shape); look only in this post, not quoted ones.
+  function count(o, key) {
+    for (const v of [o.legacy, o.counts, o.details, o.engagement_counts, o]) if (v && typeof v[key] === "number") return v[key];
+    for (const v of Object.values(o)) if (v && typeof v === "object" && !v.rest_id && typeof v[key] === "number") return v[key];
+    return null; // unknown: filters let it through
+  }
+
   function ingest(o) {
     if (!o || typeof o !== "object") return;
     // Reads both X's 2026 data shape (details / relationship_counts) and the older legacy shape.
@@ -28,6 +35,7 @@
         created: d.created_at_ms || Date.parse(L.created_at) || Date.now(),
         text: o.note_tweet?.note_tweet_results?.result?.text || d.full_text || L.full_text || "",
         views: +(o.views?.count || 0),
+        replies: count(o, "reply_count"),
         name: u.core?.name || u.legacy?.name || "",
         bio: u.profile_bio?.description || u.legacy?.description || "",
         media: (JSON.stringify(o.media_entities2 || o.legacy?.extended_entities || "").match(/https:\/\/pbs\.twimg\.com\/[^"]+?\.(?:jpg|png|webp)|https:\/\/pbs\.twimg\.com\/[a-z_]*thumb[^"]+/g) || []).filter((x, i, a) => a.indexOf(x) === i).slice(0, 2),
@@ -38,6 +46,7 @@
       for (const k of ["text", "quote", "card", "bio", "name"]) if (!next[k] && prev[k]) next[k] = prev[k];
       if (!next.media.length && prev.media?.length) next.media = prev.media;
       next.views = Math.max(next.views, prev.views || 0);
+      if (next.replies == null) next.replies = prev.replies ?? null;
       tweets.set(o.rest_id, next);
     }
     for (const v of Object.values(o)) ingest(v);
@@ -180,6 +189,11 @@
     if (S.who === "mutual" && !(i.following && i.followedBy)) return "not mutual";
     if (S.who === "follower" && !i.followedBy) return "not a follower";
     if (S.stop > 0 && repliesToday(i.sn) >= S.stop) return "replied enough";
+    // Momentum: "warm" = taking off at half the rising pace or more, "hot" = rising only.
+    if (S.heat === "warm" && speed(i) < Math.max(10, i.followers / 400)) return "not taking off";
+    if (S.heat === "hot" && !isRising(i)) return "not rising";
+    // Few replies so far = your reply sits near the top where people see it.
+    if (S.crowd && i.replies != null && i.replies > S.crowd) return "too many replies";
   }
 
   function apply() {
@@ -217,7 +231,7 @@
     const age = Math.round((Date.now() - info.created) / 60000);
     const ageT = age < 60 ? age + "m" : age < 1440 ? Math.round(age / 60) + "h" : Math.round(age / 1440) + "d";
     const hot = isRising(info) ? `<s></s> <b class="xh-hot">🔥 ${fmt(Math.round(speed(info)))}/min</b>` : "";
-    const html = `<b>${fmt(info.followers)}</b> followers <s></s> <i style="background:${dot}"></i>${rel} <s></s> ${n ? `<b>${n}</b> replied <s></s> ` : ""}<b>${fmt(info.views)}</b> views <s></s> ${ageT} ${hot}`;
+    const html = `<b>${fmt(info.followers)}</b> followers <s></s> <i style="background:${dot}"></i>${rel} <s></s> ${n ? `<b>${n}</b> replied <s></s> ` : ""}<b>${fmt(info.views)}</b> views <s></s> ${info.replies != null ? `<b>${fmt(info.replies)}</b> replies <s></s> ` : ""}${ageT} ${hot}`;
     const pill = b.querySelector(".xh-pill");
     if (pill.innerHTML !== html) pill.innerHTML = html;
   }
@@ -346,12 +360,16 @@
     ["Account size · tap several", "sizes", [["<1K", "a"], ["1–2K", "b"], ["2–5K", "c"], ["5–10K", "d"], ["10–50K", "e"], ["50K+", "f"]], true],
     ["Post age", "age", [["30m", 30], ["1h", 60], ["2h", 120], ["6h", 360], ["Any", 0]]],
     ["Max replies per person today", "stop", [["Off", 0], ["2", 2], ["3", 3], ["4", 4]]],
+    ["Momentum", "heat", [["Any", "any"], ["Warming up", "warm"], ["🔥 Rising only", "hot"]]],
+    ["Replies already on post (fewer = yours seen)", "crowd", [["Any", 0], ["<10", 10], ["<30", 30], ["<100", 100]]],
     ["Topics", "topic", [["All", "all"], ["AI·tech + fun", "aifun"], ["AI·tech only", "ai"]]],
     ["Order", "sort", [["X default", "x"], ["🔥 Rising first", "rising"]]],
   ];
   if (!S.who) S.who = "all";
 
   if (!S.sort) S.sort = "rising";
+  if (!S.heat) S.heat = "any";
+  if (S.crowd == null) S.crowd = 0;
   if (!S.topic) S.topic = "aifun";
 
   let panel, statEls;
